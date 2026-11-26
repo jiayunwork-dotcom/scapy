@@ -6,7 +6,7 @@
 Sessions: decode flow of packets when sniffing
 """
 
-from collections import defaultdict
+from collections import defaultdict, deque
 import socket
 import struct
 
@@ -21,6 +21,7 @@ from typing import (
     Any,
     Callable,
     DefaultDict,
+    Deque,
     Dict,
     Iterator,
     List,
@@ -193,6 +194,413 @@ class StringBuffer(object):
         return cast(str, self.__bytes__())
 
 
+class TCPReassemblySource(object):
+    """A captured frame that supplied part of a disputed TCP range.
+
+    ``frame`` is the 1-based ordinal processed by the session.  Without a
+    capture filter, this is the frame number in the offline file.
+    """
+
+    __slots__ = (
+        "frame",
+        "payload",
+        "sequence_start",
+        "sequence_end",
+        "segment_sequence",
+        "timestamp",
+    )
+
+    def __init__(
+        self,
+        frame,  # type: int
+        payload,  # type: bytes
+        sequence_start,  # type: int
+        sequence_end,  # type: int
+        segment_sequence=None,  # type: Optional[int]
+        timestamp=None,  # type: Optional[float]
+    ):
+        # type: (...) -> None
+        self.frame = frame
+        self.payload = payload
+        self.sequence_start = sequence_start
+        self.sequence_end = sequence_end
+        self.segment_sequence = segment_sequence
+        self.timestamp = timestamp
+
+    def to_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "frame": self.frame,
+            "payload": self.payload,
+            "sequence_start": self.sequence_start,
+            "sequence_end": self.sequence_end,
+            "segment_sequence": self.segment_sequence,
+            "timestamp": self.timestamp,
+        }
+
+    def __repr__(self):
+        # type: () -> str
+        return (
+            "TCPReassemblySource(frame=%r, sequence=[%r, %r), payload=%r)"
+            % (
+                self.frame,
+                self.sequence_start,
+                self.sequence_end,
+                self.payload,
+            )
+        )
+
+
+class TCPReassemblyDiagnostic(object):
+    """An unresolved or resolved gap/conflict in one TCP direction.
+
+    Byte offsets are zero-based application-data offsets after the SYN.
+    Relative TCP sequence numbers treat the direction's SYN as zero, so the
+    first application-data byte has relative sequence number one.
+    """
+
+    __slots__ = (
+        "kind",
+        "state",
+        "src",
+        "sport",
+        "dst",
+        "dport",
+        "isn",
+        "start",
+        "end",
+        "sources",
+        "reason",
+        "resolved_by",
+    )
+
+    def __init__(
+        self,
+        kind,  # type: str
+        state,  # type: str
+        src,  # type: str
+        sport,  # type: int
+        dst,  # type: str
+        dport,  # type: int
+        isn,  # type: Optional[int]
+        start,  # type: int
+        end,  # type: int
+        sources=None,  # type: Optional[List[TCPReassemblySource]]
+        reason=None,  # type: Optional[str]
+        resolved_by=None,  # type: Optional[int]
+    ):
+        # type: (...) -> None
+        self.kind = kind
+        self.state = state
+        self.src = src
+        self.sport = sport
+        self.dst = dst
+        self.dport = dport
+        self.isn = isn
+        self.start = start
+        self.end = end
+        self.sources = sources or []  # type: List[TCPReassemblySource]
+        self.reason = reason
+        self.resolved_by = resolved_by
+
+    @property
+    def direction(self):
+        # type: () -> str
+        return "%s:%s -> %s:%s" % (
+            self.src,
+            self.sport,
+            self.dst,
+            self.dport,
+        )
+
+    @property
+    def connection(self):
+        # type: () -> str
+        first = (self.src, self.sport)
+        second = (self.dst, self.dport)
+        if first <= second:
+            left, right = first, second
+        else:
+            left, right = second, first
+        return "%s:%s <-> %s:%s" % (left[0], left[1], right[0], right[1])
+
+    @property
+    def relative_start(self):
+        # type: () -> int
+        return self.start + 1
+
+    @property
+    def relative_end(self):
+        # type: () -> int
+        return self.end + 1
+
+    @property
+    def sequence_start(self):
+        # type: () -> Optional[int]
+        return None if self.isn is None else self.isn + 1 + self.start
+
+    @property
+    def sequence_end(self):
+        # type: () -> Optional[int]
+        return None if self.isn is None else self.isn + 1 + self.end
+
+    def to_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "kind": self.kind,
+            "state": self.state,
+            "connection": self.connection,
+            "direction": self.direction,
+            "src": self.src,
+            "sport": self.sport,
+            "dst": self.dst,
+            "dport": self.dport,
+            "isn": self.isn,
+            "start": self.start,
+            "end": self.end,
+            "relative_start": self.relative_start,
+            "relative_end": self.relative_end,
+            "sequence_start": self.sequence_start,
+            "sequence_end": self.sequence_end,
+            "reason": self.reason,
+            "resolved_by": self.resolved_by,
+            "sources": [source.to_dict() for source in self.sources],
+        }
+
+    def summary(self):
+        # type: () -> str
+        result = (
+            "%s %s %s app-bytes=[%d,%d) rel-seq=[%d,%d)"
+            % (
+                self.state,
+                self.kind,
+                self.direction,
+                self.start,
+                self.end,
+                self.relative_start,
+                self.relative_end,
+            )
+        )
+        if self.reason:
+            result += " reason=%r" % self.reason
+        for source in self.sources:
+            result += " source-frame=%d payload=%r" % (
+                source.frame,
+                source.payload,
+            )
+        return result
+
+    def __repr__(self):
+        # type: () -> str
+        return "<TCPReassemblyDiagnostic %s>" % self.summary()
+
+
+class _TCPAmbiguousFlow(object):
+    """Captured byte window for one direction in ambiguity='report' mode."""
+
+    def __init__(self, ident, src, sport, dst, dport, max_span=65536):
+        # type: (bytes, str, int, str, int, int) -> None
+        self.ident = ident
+        self.src = src
+        self.sport = sport
+        self.dst = dst
+        self.dport = dport
+        self.max_span = max_span
+        self.isn = None  # type: Optional[int]
+        self.consumed = 0
+        self.data = bytearray()
+        self.known = bytearray()
+        self.disputed = bytearray()
+        self.frames = []  # type: List[int]
+        self.frame_meta = {}  # type: Dict[int, Tuple[int, Optional[float]]]
+        self.metadata = {}  # type: Dict[str, Any]
+        self.expected_end = None  # type: Optional[int]
+        self.fin_end = None  # type: Optional[int]
+        self.rst_seen = False
+        self.fin_seen = False
+
+    def set_syn(self, isn):
+        # type: (int) -> None
+        if self.isn is None:
+            self.isn = isn
+
+    def add(
+        self,
+        seq,
+        payload,
+        frame,
+        frame_sequence=None,
+        timestamp=None,
+    ):
+        # type: (int, bytes, int, Optional[int], Optional[float]) -> List[Tuple[int, int, int, bytes, int, bytes]]  # noqa: E501
+        if not payload:
+            return []
+        if self.isn is None:
+            # The supported offline starting point is the SYN. This fallback
+            # keeps direct callers usable when only the first data segment is
+            # supplied.
+            self.isn = seq - 1
+        start = seq - self.isn - 1
+        end = start + len(payload)
+        if end <= self.consumed:
+            return []
+        if start < self.consumed:
+            payload = payload[self.consumed - start:]
+            start = self.consumed
+            end = start + len(payload)
+        if start < 0:
+            payload = payload[-start:]
+            start = 0
+            end = len(payload)
+        if end - self.consumed > self.max_span:
+            raise ValueError(
+                "Unconsumed TCP sequence span exceeds %d bytes" % self.max_span
+            )
+        index = start - self.consumed
+        needed = end - self.consumed
+        if needed > len(self.data):
+            extra = needed - len(self.data)
+            self.data.extend(b"\x00" * extra)
+            self.known.extend(b"\x00" * extra)
+            self.disputed.extend(b"\x00" * extra)
+            self.frames.extend([0] * extra)
+
+        conflicts = []  # type: List[Tuple[int, int, int, bytes, int, bytes]]
+        conflict_start = None  # type: Optional[int]
+        conflict_frame_a = 0
+
+        def close_conflict(stop):
+            # type: (int) -> None
+            nonlocal conflict_start, conflict_frame_a
+            if conflict_start is None:
+                return
+            abs_start = start + conflict_start
+            abs_end = start + stop
+            left = abs_start - self.consumed
+            right = abs_end - self.consumed
+            conflicts.append((
+                abs_start,
+                abs_end,
+                conflict_frame_a,
+                bytes(self.data[left:right]),
+                frame,
+                payload[conflict_start:stop],
+            ))
+            conflict_start = None
+            conflict_frame_a = 0
+
+        for offset, value in enumerate(payload):
+            position = index + offset
+            if self.known[position]:
+                frame_a = self.frames[position]
+                if value != self.data[position] and not self.disputed[position]:
+                    if (
+                        conflict_start is not None
+                        and frame_a != conflict_frame_a
+                    ):
+                        close_conflict(offset)
+                    if conflict_start is None:
+                        conflict_start = offset
+                        conflict_frame_a = frame_a
+                    self.disputed[position] = 1
+                else:
+                    close_conflict(offset)
+            else:
+                close_conflict(offset)
+                self.data[position] = value
+                self.known[position] = 1
+                self.frames[position] = frame
+                if frame not in self.frame_meta:
+                    self.frame_meta[frame] = (
+                        seq if frame_sequence is None else frame_sequence,
+                        timestamp,
+                    )
+        close_conflict(len(payload))
+        return conflicts
+
+    def safe_prefix(self):
+        # type: () -> Tuple[bytes, int]
+        gap = self.known.find(b"\x00")
+        conflict = self.disputed.find(b"\x01")
+        length = len(self.data)
+        if gap != -1:
+            length = min(length, gap)
+        if conflict != -1:
+            length = min(length, conflict)
+        return bytes(self.data[:length]), length
+
+    def first_conflict(self):
+        # type: () -> Optional[int]
+        position = self.disputed.find(b"\x01")
+        if position == -1:
+            return None
+        return self.consumed + position
+
+    def has_conflict(self, start, end):
+        # type: (int, int) -> bool
+        left = max(0, start - self.consumed)
+        right = max(left, end - self.consumed)
+        return self.disputed.find(b"\x01", left, right) != -1
+
+    def captured(self, start, end):
+        # type: (int, int) -> bool
+        left = start - self.consumed
+        right = end - self.consumed
+        return (
+            left >= 0
+            and right <= len(self.known)
+            and self.known.find(b"\x00", left, right) == -1
+        )
+
+    def advance(self, length):
+        # type: (int) -> None
+        if length <= 0:
+            return
+        if length > len(self.data):
+            raise ValueError("Cannot advance past captured TCP data")
+        del self.data[:length]
+        del self.known[:length]
+        del self.disputed[:length]
+        del self.frames[:length]
+        self.consumed += length
+        self.expected_end = None
+
+    def prune_frame_meta(self):
+        # type: () -> None
+        live_frames = set(self.frames)
+        self.frame_meta = {
+            frame: meta
+            for frame, meta in self.frame_meta.items()
+            if frame in live_frames
+        }
+
+    def missing_ranges(self, end=None):
+        # type: (Optional[int]) -> List[Tuple[int, int]]
+        window_end = self.consumed + len(self.known)
+        target = window_end if end is None else end
+        if target <= self.consumed:
+            return []
+        limit = target - self.consumed
+        search_end = min(limit, len(self.known))
+        ranges = []  # type: List[Tuple[int, int]]
+        position = 0
+        while position < search_end:
+            gap_start = self.known.find(b"\x00", position, search_end)
+            if gap_start == -1:
+                break
+            gap_end = self.known.find(b"\x01", gap_start, search_end)
+            if gap_end == -1:
+                gap_end = search_end
+            ranges.append((
+                self.consumed + gap_start,
+                self.consumed + gap_end,
+            ))
+            position = gap_end
+        if limit > len(self.known):
+            ranges.append((window_end, target))
+        return ranges
+
+
 def streamcls(cls: Type[Packet]) -> Callable[
     [bytes, Dict[str, Any], Dict[str, Any]],
     Optional[Packet],
@@ -239,12 +647,32 @@ class TCPSession(IPSession):
     :param app: Whether the socket is on application layer = has no TCP
                 layer. This is identical to StreamSocket so only use this if your
                 underlying source of data isn't a socket.socket.
+    :param ambiguity: When set to ``"report"``, do not zero-fill missing TCP
+                sequence ranges. Only contiguous, undisputed captured bytes are
+                passed to application reassembly, and gap/conflict diagnostics
+                are made available through ``diagnostics`` and ``finish()``.
+                The initial implementation supports non-wrapping IPv4 TCP flows
+                captured from the SYN, without IP fragments, with at most 65536
+                unconsumed sequence bytes per direction.
     """
 
-    def __init__(self, app=False, *args, **kwargs):
-        # type: (bool, *Any, **Any) -> None
+    def __init__(self, app=False, ambiguity=None, *args, **kwargs):
+        # type: (bool, Optional[str], *Any, **Any) -> None
+        if ambiguity is not None and ambiguity != "report":
+            raise ValueError("ambiguity must be None or 'report'")
+        if ambiguity == "report" and app:
+            raise ValueError(
+                "ambiguity='report' requires TCP sequence numbers and "
+                "therefore cannot be combined with app=True"
+            )
         super(TCPSession, self).__init__(*args, **kwargs)
         self.app = app
+        self.ambiguity = ambiguity
+        self.diagnostics = []  # type: List[TCPReassemblyDiagnostic]
+        self._frame_number = 0
+        self._finished = False
+        self._ambiguous_flows = {}  # type: Dict[bytes, _TCPAmbiguousFlow]
+        self._ambiguous_outputs = deque()  # type: Deque[Packet]
         if app:
             self.data = StringBuffer()
             self.metadata = {}  # type: Dict[str, Any]
@@ -332,6 +760,9 @@ class TCPSession(IPSession):
                 return packet
             return None
 
+        if self.ambiguity == "report":
+            self._frame_number += 1
+
         _pkt = super(TCPSession, self).process(pkt)
         if _pkt is None:
             return None
@@ -347,8 +778,15 @@ class TCPSession(IPSession):
         new_data = pay.original
         # Match packets by a unique TCP identifier
         ident = self._get_ident(pkt)
-        data, metadata = self.tcp_frags[ident]
         tcp_session = self.tcp_sessions[self._get_ident(pkt, True)]
+        if self.ambiguity == "report":
+            return self._process_ambiguous(
+                pkt,
+                ident,
+                tcp_session,
+                self._frame_number,
+            )
+        data, metadata = self.tcp_frags[ident]
         # Handle TCP sequence numbers
         seq = pkt[TCP].seq
         if "seq" not in metadata:
@@ -449,6 +887,301 @@ class TCPSession(IPSession):
             return pkt
         return None
 
+    def _get_ambiguous_flow(self, pkt, ident):
+        # type: (Packet, bytes) -> _TCPAmbiguousFlow
+        flow = self._ambiguous_flows.get(ident)
+        if flow is not None:
+            return flow
+        tcp = pkt["TCP"]
+        underlayer = tcp.underlayer
+        src = str(getattr(underlayer, "src", ""))
+        dst = str(getattr(underlayer, "dst", ""))
+        sport = int(tcp.sport)
+        dport = int(tcp.dport)
+        flow = _TCPAmbiguousFlow(ident, src, sport, dst, dport)
+        self._ambiguous_flows[ident] = flow
+        return flow
+
+    def _add_conflict_diagnostics(
+        self,
+        flow,
+        isn,
+        conflicts,
+        current_sequence,
+        current_timestamp,
+    ):
+        # type: (_TCPAmbiguousFlow, int, List[Tuple[int, int, int, bytes, int, bytes]], int, Optional[float]) -> None  # noqa: E501
+        for start, end, frame_a, data_a, frame_b, data_b in conflicts:
+            sequence_start = isn + 1 + start
+            sequence_end = isn + 1 + end
+            meta_a = flow.frame_meta.get(frame_a)
+            sources = [
+                TCPReassemblySource(
+                    frame_a,
+                    data_a,
+                    sequence_start,
+                    sequence_end,
+                    segment_sequence=meta_a[0] if meta_a else None,
+                    timestamp=meta_a[1] if meta_a else None,
+                ),
+                TCPReassemblySource(
+                    frame_b,
+                    data_b,
+                    sequence_start,
+                    sequence_end,
+                    segment_sequence=current_sequence,
+                    timestamp=current_timestamp,
+                ),
+            ]
+            self.diagnostics.append(
+                TCPReassemblyDiagnostic(
+                    "conflict",
+                    "open",
+                    flow.src,
+                    flow.sport,
+                    flow.dst,
+                    flow.dport,
+                    isn,
+                    start,
+                    end,
+                    sources=sources,
+                    reason="different retransmitted payload",
+                )
+            )
+
+    def _update_content_length_end(self, flow, data):
+        # type: (_TCPAmbiguousFlow, bytes) -> None
+        header_end = data.find(b"\r\n\r\n")
+        if header_end == -1:
+            flow.expected_end = None
+            return
+        try:
+            from scapy.layers.http import HTTP
+
+            parsed = HTTP(data)
+            length = getattr(parsed, "Content_Length", None)
+            if length is None:
+                flow.expected_end = None
+                return
+            length = int(length)
+        except (TypeError, ValueError) as ex:
+            log_runtime.debug("Invalid HTTP Content-Length: %s", ex)
+            flow.expected_end = None
+            return
+        flow.expected_end = flow.consumed + header_end + 4 + length
+
+    def _wrap_ambiguous_packet(self, pkt, app_packet, isn, message_start):
+        # type: (Packet, Packet, int, int) -> Packet
+        from scapy.layers.inet import IP, TCP
+
+        outer = pkt.copy()
+        outer[TCP].remove_payload()
+        outer[TCP].seq = isn + 1 + message_start
+        if IP in outer:
+            outer[IP].len = None
+            outer[IP].chksum = None
+        outer = outer / app_packet
+        outer.wirelen = None
+        return outer
+
+    def _quarantine_conflicted_message(self, flow):
+        # type: (_TCPAmbiguousFlow) -> bool
+        """Skip a fully captured Content-Length message containing a conflict.
+
+        The message is not returned to the application.  Its clean headers are
+        still sufficient to find the following message boundary, so later
+        undisputed messages can continue to be analyzed.
+        """
+        conflict = flow.first_conflict()
+        end = flow.expected_end
+        if conflict is None or end is None:
+            return False
+        length = end - flow.consumed
+        if length <= 0:
+            return False
+        if not flow.has_conflict(flow.consumed, end):
+            return False
+        if flow.has_conflict(end, end + flow.max_span):
+            # The dispute crosses the declared message boundary.  Resync is
+            # not safe without choosing one of the disputed versions.
+            return False
+        if not flow.captured(flow.consumed, end):
+            return False
+        flow.advance(length)
+        flow.metadata.clear()
+        flow.prune_frame_meta()
+        return True
+
+    def _http_packet_is_complete(self, packet, data):
+        # type: (Packet, bytes) -> bool
+        try:
+            from scapy.layers.http import HTTP, HTTPRequest, HTTPResponse
+        except ImportError:
+            return True
+        if not isinstance(packet, HTTP):
+            return True
+        message = packet.payload
+        if not isinstance(message, (HTTPRequest, HTTPResponse)):
+            # HTTP.tcp_reassemble() returns an incompletely dissected prefix
+            # as HTTP/Raw.  In ambiguity mode, never report that as a message.
+            return False
+        length = getattr(packet, "Content_Length", None)
+        if length is None:
+            return True
+        try:
+            length = int(length)
+        except (TypeError, ValueError):
+            return False
+        header_end = data.find(b"\r\n\r\n")
+        return header_end != -1 and len(data) >= header_end + 4 + length
+
+    def _pump_ambiguous(self, pkt, ident, flow, tcp_session):
+        # type: (Packet, bytes, _TCPAmbiguousFlow, Dict[str, Any]) -> None
+        from scapy.layers.inet import TCP
+
+        while True:
+            data, data_len = flow.safe_prefix()
+            if not data:
+                return
+            metadata = flow.metadata
+            min_len = metadata.get("tcp_min_len")
+            if min_len is not None and data_len < min_len:
+                return
+            metadata.pop("tcp_min_len", None)
+            if "tcp_reassemble" not in metadata:
+                pay_class = pkt[TCP].guess_payload_class(data)
+                metadata["pay_class"] = pay_class
+                metadata["tcp_reassemble"] = streamcls(pay_class)
+            tcp_reassemble = metadata["tcp_reassemble"]
+            metadata["original"] = pkt
+            metadata["ident"] = ident
+            packet = tcp_reassemble(data, metadata, tcp_session)
+            if packet is not None and not self._http_packet_is_complete(
+                packet,
+                data,
+            ):
+                # HTTP can provisionally return a partial header as HTTP/Raw
+                # or derive a zero Content-Length before the terminating
+                # CRLF.  Do not retain its provisional detect_end/http_end.
+                flow.metadata.clear()
+                packet = None
+            if packet is None:
+                self._update_content_length_end(flow, data)
+                if self._quarantine_conflicted_message(flow):
+                    continue
+                return
+
+            padding = self._strip_padding(packet)
+            http_end = metadata.get("http_end")
+            if padding is not None:
+                message_len = data_len - len(padding)
+            elif isinstance(http_end, int):
+                message_len = http_end
+            else:
+                message_len = data_len
+            if message_len <= 0 or message_len > data_len:
+                message_len = data_len
+
+            message_start = flow.consumed
+            flow.advance(message_len)
+            flow.metadata.clear()
+            flow.prune_frame_meta()
+            wrapped = self._wrap_ambiguous_packet(
+                pkt,
+                packet,
+                flow.isn if flow.isn is not None else 0,
+                message_start,
+            )
+            self._ambiguous_outputs.append(wrapped)
+
+    def _process_ambiguous(self, pkt, ident, tcp_session, frame_number):
+        # type: (Packet, bytes, Dict[str, Any], int) -> Optional[Packet]
+        from scapy.layers.inet import TCP
+
+        flow = self._get_ambiguous_flow(pkt, ident)
+        tcp = pkt[TCP]
+        seq = int(tcp.seq)
+        timestamp = getattr(pkt, "time", None)
+        try:
+            timestamp_value = None if timestamp is None else float(timestamp)
+        except (TypeError, ValueError):
+            timestamp_value = None
+
+        flags = tcp.flags
+        if flags.S:
+            flow.set_syn(seq)
+        if flow.isn is None:
+            flow.set_syn(seq - 1)
+        isn = flow.isn if flow.isn is not None else seq - 1
+
+        payload = bytes(tcp.payload.original or b"")
+        sequence_offset = 1 if flags.S else 0
+        if payload:
+            conflicts = flow.add(
+                seq + sequence_offset,
+                payload,
+                frame_number,
+                frame_sequence=seq,
+                timestamp=timestamp_value,
+            )
+            self._add_conflict_diagnostics(
+                flow,
+                isn,
+                conflicts,
+                seq,
+                timestamp_value,
+            )
+
+        if flags.F:
+            flow.fin_seen = True
+            flow.fin_end = (
+                seq + sequence_offset + len(payload) - (isn + 1)
+            )
+        if flags.R:
+            flow.rst_seen = True
+        if flags.P:
+            flow.metadata["tcp_psh"] = True
+
+        self._pump_ambiguous(pkt, ident, flow, tcp_session)
+        if self._ambiguous_outputs:
+            return self._ambiguous_outputs.popleft()
+        return None
+
+    def finish(self):
+        # type: () -> List[TCPReassemblyDiagnostic]
+        """Finish offline input and record ranges still missing or disputed."""
+        if self.ambiguity != "report":
+            return []
+        if not self._finished:
+            self._finished = True
+            for flow in self._ambiguous_flows.values():
+                window_end = flow.consumed + len(flow.data)
+                target = window_end
+                if flow.expected_end is not None:
+                    target = max(target, flow.expected_end)
+                if flow.fin_end is not None:
+                    target = max(target, flow.fin_end)
+                for start, end in flow.missing_ranges(target):
+                    self.diagnostics.append(
+                        TCPReassemblyDiagnostic(
+                            "missing",
+                            "open",
+                            flow.src,
+                            flow.sport,
+                            flow.dst,
+                            flow.dport,
+                            flow.isn,
+                            start,
+                            end,
+                            reason="byte range absent from capture at finish",
+                        )
+                    )
+        return [
+            diagnostic
+            for diagnostic in self.diagnostics
+            if diagnostic.state == "open"
+        ]
+
     def recv(self, sock: 'SuperSocket') -> Iterator[Packet]:
         """
         Will be called by sniff() to ask for a packet
@@ -491,4 +1224,7 @@ class TCPSession(IPSession):
                 return None
             if pkt:
                 yield pkt
+            if self.ambiguity == "report":
+                while self._ambiguous_outputs:
+                    yield self._ambiguous_outputs.popleft()
         return None

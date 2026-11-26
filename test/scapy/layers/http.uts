@@ -233,6 +233,166 @@ second = session.process(b"", cls=HTTP)
 assert first[HTTPRequest].Path == b"/first"
 assert second[HTTPRequest].Path == b"/second"
 
+= TCPSession ambiguity report with gaps, conflicts, HTTP and finish
+~ http ambiguity
+
+import importlib.util
+
+from scapy.layers.http import HTTPRequest, HTTPResponse
+
+_spec = importlib.util.spec_from_file_location(
+    "tcp_ambiguity_report_example",
+    scapy_path("examples/tcp_ambiguity_report.py"),
+)
+ambiguity_example = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ambiguity_example)
+
+_pcap, expected, ambiguous_packets, ambiguous_session = ambiguity_example.run()
+diagnostics = ambiguous_session.diagnostics
+open_diagnostics = ambiguous_session.finish()
+assert ambiguous_session.finish() == open_diagnostics
+assert len(ambiguous_packets) == 7
+
+seen_messages = {}
+for ambiguous_packet in ambiguous_packets:
+    direction = ambiguity_example.direction_key(ambiguous_packet)
+    if HTTPRequest in ambiguous_packet:
+        layer = ambiguous_packet[HTTPRequest]
+        item = (layer.Path, bytes(layer.payload))
+    else:
+        layer = ambiguous_packet[HTTPResponse]
+        item = (int(layer.Status_Code), bytes(layer.payload))
+    seen_messages.setdefault(direction, []).append(item)
+
+assert seen_messages == expected["delivered"]
+a_c2s = "10.0.0.1:12001 -> 10.0.0.2:80"
+a_s2c = "10.0.0.2:80 -> 10.0.0.1:12001"
+b_c2s = "10.0.0.3:33001 -> 10.0.0.4:8080"
+b_s2c = "10.0.0.4:8080 -> 10.0.0.3:33001"
+assert [path for path, body in seen_messages[a_c2s]].count(b"/a/order") == 1
+assert b"TWO-TWO" not in bytes(ambiguous_packets[0][HTTPRequest].payload)
+
+def diagnostic_for(direction, kind, start, end):
+    matches = [
+        diagnostic
+        for diagnostic in diagnostics
+        if diagnostic.direction == direction
+        and diagnostic.kind == kind
+        and diagnostic.start == start
+        and diagnostic.end == end
+    ]
+    assert len(matches) == 1
+    return matches[0]
+
+a_isn, a_layout = expected["layouts"][a_c2s]
+a_items = {item["label"]: item for item in a_layout}
+conflict_item = a_items["A-C4 conflict-held"]
+conflict_start = (
+    conflict_item["start"]
+    + ambiguity_example.header_end(conflict_item["data"])
+    + 2
+)
+conflict_end = conflict_start + 5
+conflict_diagnostic = diagnostic_for(
+    a_c2s, "conflict", conflict_start, conflict_end
+)
+assert [source.frame for source in conflict_diagnostic.sources] == [12, 13]
+assert conflict_diagnostic.sources[0].payload == b"NFLIC"
+assert conflict_diagnostic.sources[1].payload == b"OGMHB"
+assert conflict_diagnostic.relative_start == conflict_start + 1
+assert conflict_diagnostic.relative_end == conflict_end + 1
+assert conflict_diagnostic.sequence_start == a_isn + 1 + conflict_start
+
+gap_item = a_items["A-C6 trailing-gap-held"]
+gap_start = gap_item["start"] + ambiguity_example.header_end(gap_item["data"]) + 2
+gap_end = gap_start + 5
+gap_diagnostic = diagnostic_for(a_c2s, "missing", gap_start, gap_end)
+assert gap_diagnostic.sources == []
+
+_, a_response_layout = expected["layouts"][a_s2c]
+a_response_items = {item["label"]: item for item in a_response_layout}
+response_gap = a_response_items["A-S2 gap-held"]
+response_gap_start = (
+    response_gap["start"]
+    + ambiguity_example.header_end(response_gap["data"])
+    + 2
+)
+response_gap_end = response_gap_start + 5
+diagnostic_for(a_s2c, "missing", response_gap_start, response_gap_end)
+
+b_isn, b_layout = expected["layouts"][b_c2s]
+b_items = {item["label"]: item for item in b_layout}
+b_conflict_item = b_items["B-C2 conflict-held"]
+b_conflict_start = (
+    b_conflict_item["start"]
+    + ambiguity_example.header_end(b_conflict_item["data"])
+    + 1
+)
+b_conflict_end = b_conflict_start + 4
+b_conflict = diagnostic_for(
+    b_c2s, "conflict", b_conflict_start, b_conflict_end
+)
+assert [source.frame for source in b_conflict.sources] == [20, 21]
+assert b_conflict.sequence_start == b_isn + 1 + b_conflict_start
+
+_, b_response_layout = expected["layouts"][b_s2c]
+b_response_items = {item["label"]: item for item in b_response_layout}
+b_response_gap = b_response_items["B-S2 gap-held"]
+b_response_gap_start = (
+    b_response_gap["start"]
+    + ambiguity_example.header_end(b_response_gap["data"])
+    + 1
+)
+b_response_gap_end = b_response_gap_start + 5
+diagnostic_for(b_s2c, "missing", b_response_gap_start, b_response_gap_end)
+
+assert len([d for d in diagnostics if d.kind == "conflict"]) == 2
+assert len([d for d in diagnostics if d.kind == "missing"]) == 3
+assert len(open_diagnostics) == 5
+assert all(d.state == "open" for d in open_diagnostics)
+assert {d.direction for d in diagnostics} == {
+    a_c2s, a_s2c, b_c2s, b_s2c
+}
+
+= TCPSession ambiguity report rejects provisional CL=0 prefix
+~ http ambiguity
+
+zero_request = (
+    b"POST /zero HTTP/1.1\r\nHost: example\r\n"
+    b"Content-Length: 0\r\n\r\n"
+)
+five_request = (
+    b"POST /five HTTP/1.1\r\nHost: example\r\n"
+    b"Content-Length: 5\r\n\r\nabcde"
+)
+header_end = zero_request.index(b"\r\n\r\n")
+provisional_cut = header_end + 1
+ambiguous_isn = 4242
+provisional_packets = [
+    IP(src="192.0.2.1", dst="198.51.100.1") /
+    TCP(sport=40000, dport=80, flags="S", seq=ambiguous_isn),
+    IP(src="192.0.2.1", dst="198.51.100.1") /
+    TCP(sport=40000, dport=80, flags="PA", seq=ambiguous_isn + 1) /
+    zero_request[:provisional_cut],
+    IP(src="192.0.2.1", dst="198.51.100.1") /
+    TCP(
+        sport=40000,
+        dport=80,
+        flags="PA",
+        seq=ambiguous_isn + 1 + provisional_cut,
+    ) /
+    (zero_request[provisional_cut:] + five_request),
+]
+provisional_session = TCPSession(ambiguity="report")
+provisional_result = sniff(
+    offline=provisional_packets,
+    session=provisional_session,
+)
+assert [
+    packet[HTTPRequest].Path for packet in provisional_result
+] == [b"/zero", b"/five"]
+assert provisional_session.finish() == []
+
 = Test chunked with gzip
 
 conf.contribs["http"]["auto_compression"] = False
