@@ -393,6 +393,169 @@ assert [
 ] == [b"/zero", b"/five"]
 assert provisional_session.finish() == []
 
+= TCPSession ambiguity report keeps capture sources distinct
+~ http ambiguity
+# A PCAPNG writer limited to one section and name-keyed interfaces cannot
+# express two interfaces sharing a name or a second Section Header Block, so
+# these fixtures build the little-endian blocks directly.
+import struct as _struct
+_ng_pad4 = lambda data: data + b"\x00" * ((-len(data)) % 4)
+_ng_block = lambda block_type, body: _struct.pack("<II", block_type, 12 + len(body)) + body + _struct.pack("<I", 12 + len(body))
+_ng_shb = lambda: _ng_block(0x0A0D0D0A, b"\x4d\x3c\x2b\x1a" + _struct.pack("<HHq", 1, 0, -1))
+_ng_idb = lambda ifname=b"": _ng_block(1, _struct.pack("<HHI", 1, 0, 262144) + (_struct.pack("<HH", 2, len(ifname)) + _ng_pad4(ifname) + _struct.pack("<HH", 0, 0) if ifname else b""))
+_ng_epb = lambda interface_id, timestamp_us, packet: _ng_block(6, _struct.pack("<IIIII", interface_id, timestamp_us >> 32, timestamp_us & 0xFFFFFFFF, len(bytes(packet)), len(bytes(packet))) + _ng_pad4(bytes(packet)))
+from scapy.utils import CaptureSource, PcapNgReader
+from scapy.layers.http import HTTPRequest as _HTTPRequest
+_cs_src, _cs_dst = "10.0.0.1", "10.0.0.2"
+_cs_sport, _cs_dport = 5555, 80
+_cs_isn = 1000
+_cs_ifname = b"mon0"
+_cs_request = (
+    b"POST /split HTTP/1.1\r\nHost: example.test\r\n"
+    b"Content-Length: 4\r\n\r\nbody"
+)
+_cs_cut = _cs_request.index(b"\r\n\r\n") + 4
+_cs_tcp = lambda flags, seq, payload=b"": Ether() / IP(src=_cs_src, dst=_cs_dst) / TCP(sport=_cs_sport, dport=_cs_dport, seq=seq, flags=flags) / (Raw(load=payload) if payload else b"")
+_cs_syn = _cs_tcp("S", _cs_isn)
+_cs_first = _cs_tcp("PA", _cs_isn + 1, _cs_request[:_cs_cut])
+_cs_second = _cs_tcp(
+    "PA", _cs_isn + 1 + _cs_cut, _cs_request[_cs_cut:]
+)
+_cs_fin_first = _cs_tcp("FA", _cs_isn + 1 + _cs_cut)
+_cs_fin_second = _cs_tcp("FA", _cs_isn + 1 + len(_cs_request))
+# --- Two interfaces of one section, same name / 5-tuple / sequence numbers
+_cs_path = get_temp_file(autoext=".pcapng")
+_cs_fd = open(_cs_path, "wb")
+_cs_fd.write(_ng_shb())
+_cs_fd.write(_ng_idb(_cs_ifname))
+_cs_fd.write(_ng_idb(_cs_ifname))
+_cs_fd.write(_ng_epb(0, 1_000_000, _cs_syn))
+_cs_fd.write(_ng_epb(0, 2_000_000, _cs_first))
+_cs_fd.write(_ng_epb(0, 2_500_000, _cs_fin_first))
+_cs_fd.write(_ng_epb(1, 3_000_000, _cs_second))
+_cs_fd.write(_ng_epb(1, 3_500_000, _cs_fin_second))
+_cs_fd.close()
+_cs_reader = PcapNgReader(_cs_path)
+_cs_seen = [packet.capture_source for packet in _cs_reader]
+_cs_reader.close()
+assert [source.interface_id for source in _cs_seen] == [0, 0, 0, 1, 1]
+assert all(source.section == 0 for source in _cs_seen)
+assert all(source.interface_name == _cs_ifname.decode("utf-8") for source in _cs_seen)
+assert len({source.key for source in _cs_seen}) == 2
+_cs_session = TCPSession(ambiguity="report")
+_cs_decoded = sniff(offline=_cs_path, session=_cs_session)
+_cs_session.finish()
+assert not any(_HTTPRequest in packet for packet in _cs_decoded)
+_cs_flow_sources = {flow.source for flow in _cs_session._ambiguous_flows.values()}
+assert len(_cs_flow_sources) == 2
+assert {source.interface_id for source in _cs_flow_sources} == {0, 1}
+# Each interface only reports its own missing half, never a merged request.
+_cs_diag_sources = {diagnostic.capture_source.interface_id for diagnostic in _cs_session.diagnostics}
+# Interface 0 parses Content-Length and reports the missing body; the
+# body-only interface cannot know the message length and stays silent.
+assert _cs_diag_sources == {0}
+assert all(diagnostic.kind == "missing" for diagnostic in _cs_session.diagnostics)
+assert _cs_session.diagnostics[0].capture_source.interface_id == 0
+# Erasing the sources restores the historical merging behavior.
+_cs_merged_packets = rdpcap(_cs_path)
+[_cs_packet.__setattr__("capture_source", None) for _cs_packet in _cs_merged_packets]
+_cs_merged = sniff(offline=_cs_merged_packets, session=TCPSession(ambiguity="report"))
+assert any(_HTTPRequest in packet for packet in _cs_merged)
+
+= TCPSession ambiguity report resets interface scope on a new section
+~ http ambiguity
+_cs_section_path = get_temp_file(autoext=".pcapng")
+_cs_fd = open(_cs_section_path, "wb")
+_cs_fd.write(_ng_shb())
+_cs_fd.write(_ng_idb(_cs_ifname))
+_cs_fd.write(_ng_epb(0, 1_000_000, _cs_syn))
+_cs_fd.write(_ng_epb(0, 2_000_000, _cs_first))
+_cs_fd.write(_ng_epb(0, 2_500_000, _cs_fin_first))
+# Second section: interface IDs restart at zero.
+_cs_fd.write(_ng_shb())
+_cs_fd.write(_ng_idb(_cs_ifname))
+_cs_fd.write(_ng_epb(0, 3_000_000, _cs_syn))
+_cs_fd.write(_ng_epb(0, 4_000_000, _cs_second))
+_cs_fd.write(_ng_epb(0, 4_500_000, _cs_fin_second))
+_cs_fd.close()
+_cs_reader = PcapNgReader(_cs_section_path)
+_cs_section_sources = [packet.capture_source for packet in _cs_reader]
+_cs_reader.close()
+assert [source.section for source in _cs_section_sources] == [0, 0, 0, 1, 1, 1]
+assert all(source.interface_id == 0 for source in _cs_section_sources)
+_cs_section_session = TCPSession(ambiguity="report")
+_cs_section_decoded = sniff(offline=_cs_section_path, session=_cs_section_session)
+_cs_section_session.finish()
+assert not any(_HTTPRequest in packet for packet in _cs_section_decoded)
+_cs_section_numbers = {flow.source.section for flow in _cs_section_session._ambiguous_flows.values()}
+assert _cs_section_numbers == {0, 1}
+assert {diagnostic.capture_source.section for diagnostic in _cs_section_session.diagnostics} == {0, 1}
+
+= TCPSession ambiguity report separates identical numbers across files
+~ http ambiguity
+_cs_file_a = get_temp_file(autoext=".pcapng")
+_cs_file_b = get_temp_file(autoext=".pcapng")
+_cs_fd = open(_cs_file_a, "wb")
+_cs_fd.write(_ng_shb() + _ng_idb(_cs_ifname) + _ng_epb(0, 1_000_000, _cs_syn) + _ng_epb(0, 2_000_000, _cs_first) + _ng_epb(0, 3_000_000, _cs_fin_first))
+_cs_fd.close()
+_cs_fd = open(_cs_file_b, "wb")
+_cs_fd.write(_ng_shb() + _ng_idb(_cs_ifname) + _ng_epb(0, 1_000_000, _cs_syn) + _ng_epb(0, 2_000_000, _cs_second) + _ng_epb(0, 3_000_000, _cs_fin_second))
+_cs_fd.close()
+_cs_multi_session = TCPSession(ambiguity="report")
+_cs_multi_decoded = sniff(offline=[_cs_file_a, _cs_file_b], session=_cs_multi_session)
+_cs_multi_session.finish()
+assert not any(_HTTPRequest in packet for packet in _cs_multi_decoded)
+assert {flow.source.filename for flow in _cs_multi_session._ambiguous_flows.values()} == {_cs_file_a, _cs_file_b}
+assert {diagnostic.capture_source.filename for diagnostic in _cs_multi_session.diagnostics} == {_cs_file_a, _cs_file_b}
+
+= TCPSession capture sources survive copies, pickling and reader close
+~ http ambiguity
+_cs_complete_path = get_temp_file(autoext=".pcapng")
+_cs_full = _cs_tcp("PA", _cs_isn + 1, _cs_request)
+_cs_fd = open(_cs_complete_path, "wb")
+_cs_fd.write(_ng_shb() + _ng_idb(_cs_ifname) + _ng_epb(0, 1_000_000, _cs_syn) + _ng_epb(0, 2_000_000, _cs_full))
+_cs_fd.close()
+_cs_complete_session = TCPSession(ambiguity="report")
+_cs_complete_decoded = sniff(offline=_cs_complete_path, session=_cs_complete_session)
+_cs_message = next(packet for packet in _cs_complete_decoded if _HTTPRequest in packet)
+assert _cs_message[_HTTPRequest].Path == b"/split"
+assert bytes(_cs_message[_HTTPRequest].payload) == b"body"
+_cs_origin = _cs_message.capture_source
+assert isinstance(_cs_origin, CaptureSource)
+assert _cs_origin.filename == _cs_complete_path
+assert _cs_origin.section == 0
+assert _cs_origin.interface_id == 0
+# Packet.copy() / clone_with() keep the origin.
+assert _cs_message.copy().capture_source == _cs_origin
+assert _cs_message.clone_with().capture_source == _cs_origin
+# Pickling keeps it too.
+import pickle as _pickle
+assert _pickle.loads(_pickle.dumps(_cs_message)).capture_source == _cs_origin
+# After the reader is closed the origin is still traceable.
+_cs_closed_reader = PcapNgReader(_cs_complete_path)
+_cs_closed_reader.close()
+assert _cs_closed_reader.f.closed
+assert _cs_origin.to_dict()["interface_name"] == _cs_ifname.decode("utf-8")
+# Diagnostic frame sources carry the same capture point.
+assert all(_cs_source.capture_source == _cs_origin for _cs_diagnostic in _cs_complete_session.diagnostics for _cs_source in _cs_diagnostic.sources)
+
+= TCPSession single capture point keeps the historical reassembly
+~ http ambiguity
+_cs_single_session = TCPSession(ambiguity="report")
+_cs_single_decoded = sniff(offline=_cs_complete_path, session=_cs_single_session)
+assert _cs_single_session.finish() == []
+assert len([packet for packet in _cs_single_decoded if _HTTPRequest in packet]) == 1
+# The classic (zero-filling) TCPSession still reassembles a complete flow.
+_cs_classic_session = TCPSession()
+_cs_classic_decoded = sniff(offline=_cs_complete_path, session=_cs_classic_session)
+assert any(_HTTPRequest in packet for packet in _cs_classic_decoded)
+assert _cs_classic_decoded[-1].capture_source is not None
+# Packets without any capture origin (hand-built / live) keep one shared
+# identity, preserving the historical behavior.
+_cs_live_a = IP(src="192.0.2.1", dst="198.51.100.1") / TCP(sport=40000, dport=80, flags="PA", seq=1) / b"GET / HTTP/1.1\r\n\r\n"
+assert _cs_live_a.capture_source is None
+assert TCPSession(ambiguity="report").process(_cs_live_a) is None
+
 = Test chunked with gzip
 
 conf.contribs["http"]["auto_compression"] = False

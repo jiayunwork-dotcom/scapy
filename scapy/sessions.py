@@ -15,6 +15,7 @@ from scapy.data import MTU
 from scapy.error import log_runtime
 from scapy.packet import Packet
 from scapy.pton_ntop import inet_pton
+from scapy.utils import CaptureSource
 
 # Typing imports
 from typing import (
@@ -208,6 +209,7 @@ class TCPReassemblySource(object):
         "sequence_end",
         "segment_sequence",
         "timestamp",
+        "capture_source",
     )
 
     def __init__(
@@ -218,6 +220,7 @@ class TCPReassemblySource(object):
         sequence_end,  # type: int
         segment_sequence=None,  # type: Optional[int]
         timestamp=None,  # type: Optional[float]
+        capture_source=None,  # type: Optional[CaptureSource]
     ):
         # type: (...) -> None
         self.frame = frame
@@ -226,6 +229,7 @@ class TCPReassemblySource(object):
         self.sequence_end = sequence_end
         self.segment_sequence = segment_sequence
         self.timestamp = timestamp
+        self.capture_source = capture_source
 
     def to_dict(self):
         # type: () -> Dict[str, Any]
@@ -236,17 +240,28 @@ class TCPReassemblySource(object):
             "sequence_end": self.sequence_end,
             "segment_sequence": self.segment_sequence,
             "timestamp": self.timestamp,
+            "capture_source": (
+                None
+                if self.capture_source is None
+                else self.capture_source.to_dict()
+            ),
         }
 
     def __repr__(self):
         # type: () -> str
+        origin = (
+            ""
+            if self.capture_source is None
+            else " source=%r" % self.capture_source.summary()
+        )
         return (
-            "TCPReassemblySource(frame=%r, sequence=[%r, %r), payload=%r)"
+            "TCPReassemblySource(frame=%r, sequence=[%r, %r), payload=%r%s)"
             % (
                 self.frame,
                 self.sequence_start,
                 self.sequence_end,
                 self.payload,
+                origin,
             )
         )
 
@@ -272,6 +287,7 @@ class TCPReassemblyDiagnostic(object):
         "sources",
         "reason",
         "resolved_by",
+        "capture_source",
     )
 
     def __init__(
@@ -288,6 +304,7 @@ class TCPReassemblyDiagnostic(object):
         sources=None,  # type: Optional[List[TCPReassemblySource]]
         reason=None,  # type: Optional[str]
         resolved_by=None,  # type: Optional[int]
+        capture_source=None,  # type: Optional[CaptureSource]
     ):
         # type: (...) -> None
         self.kind = kind
@@ -302,6 +319,7 @@ class TCPReassemblyDiagnostic(object):
         self.sources = sources or []  # type: List[TCPReassemblySource]
         self.reason = reason
         self.resolved_by = resolved_by
+        self.capture_source = capture_source
 
     @property
     def direction(self):
@@ -365,6 +383,11 @@ class TCPReassemblyDiagnostic(object):
             "reason": self.reason,
             "resolved_by": self.resolved_by,
             "sources": [source.to_dict() for source in self.sources],
+            "capture_source": (
+                None
+                if self.capture_source is None
+                else self.capture_source.to_dict()
+            ),
         }
 
     def summary(self):
@@ -381,6 +404,8 @@ class TCPReassemblyDiagnostic(object):
                 self.relative_end,
             )
         )
+        if self.capture_source is not None:
+            result += " source=%s" % self.capture_source.summary()
         if self.reason:
             result += " reason=%r" % self.reason
         for source in self.sources:
@@ -398,13 +423,18 @@ class TCPReassemblyDiagnostic(object):
 class _TCPAmbiguousFlow(object):
     """Captured byte window for one direction in ambiguity='report' mode."""
 
-    def __init__(self, ident, src, sport, dst, dport, max_span=65536):
-        # type: (bytes, str, int, str, int, int) -> None
+    def __init__(self, ident, src, sport, dst, dport, source=None,
+                 max_span=65536):
+        # type: (bytes, str, int, str, int, Optional[CaptureSource], int) -> None
         self.ident = ident
         self.src = src
         self.sport = sport
         self.dst = dst
         self.dport = dport
+        # Capture point (file/section/interface) this flow belongs to.
+        # Once set, packets from another capture point are never mixed in,
+        # even if their TCP 5-tuple and sequence numbers are identical.
+        self.source = source
         self.max_span = max_span
         self.isn = None  # type: Optional[int]
         self.consumed = 0
@@ -615,6 +645,27 @@ def streamcls(cls: Type[Packet]) -> Callable[
         return lambda data, *_: data and cls(data)
 
 
+def _capture_source_hash(key):
+    # type: (Tuple[Any, ...]) -> int
+    """Deterministic 64-bit FNV-1a hash of a CaptureSource identity key.
+
+    Unlike Python's salted ``hash()`` this is stable across processes, which
+    keeps the bytes built by ``_get_ident()`` reproducible.  A hash collision
+    cannot cause cross-source merging on its own: flows additionally store
+    their CaptureSource and reject packets coming from another one.
+    """
+    digest = 0xCBF29CE484222325
+    for part in key:
+        if isinstance(part, str):
+            raw = part.encode("utf-8", "surrogateescape")
+        else:
+            raw = struct.pack("!q", part)
+        for byte in raw:
+            digest ^= byte
+            digest = (digest * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return digest
+
+
 class TCPSession(IPSession):
     """A Session that reconstructs TCP streams.
 
@@ -690,21 +741,48 @@ class TCPSession(IPSession):
         from scapy.layers.inet import TCP
         self.stop_dissection_after = TCP
 
+    def _get_source(self, pkt):
+        # type: (Packet) -> Optional[CaptureSource]
+        """Capture point (file/section/interface) the packet was read from.
+
+        Packets that did not come from an offline reader carry no source;
+        they all share the ``None`` capture point, which preserves the
+        historical behavior for live and hand-built packet streams.
+        """
+        return getattr(pkt, "capture_source", None)
+
     def _get_ident(self, pkt, session=False):
         # type: (Packet, bool) -> bytes
         underlayer = pkt["TCP"].underlayer
         af = socket.AF_INET6 if "IPv6" in pkt else socket.AF_INET
         src = underlayer and inet_pton(af, underlayer.src) or b""
         dst = underlayer and inet_pton(af, underlayer.dst) or b""
+        source = self._get_source(pkt)
+        # Prefix the TCP identity with the capture point so that identical
+        # streams seen on distinct interfaces, sections or files are never
+        # merged.  A deterministic 64-bit hash keeps the ident compact while
+        # staying reproducible within and across runs; collisions only merge
+        # capture points and are treated below via explicit source checks.
+        if source is not None:
+            source_prefix = b"S" + struct.pack(
+                "!Q",
+                _capture_source_hash(source.key),
+            )
+        else:
+            source_prefix = b"N"
         if session:
             # Bidirectional
             def xor(x, y):
                 # type: (bytes, bytes) -> bytes
                 return bytes(a ^ b for a, b in zip(x, y))
-            return struct.pack("!4sH", xor(src, dst), pkt.dport ^ pkt.sport)
+            return source_prefix + struct.pack(
+                "!4sH", xor(src, dst), pkt.dport ^ pkt.sport
+            )
         else:
             # Uni-directional
-            return src + dst + struct.pack("!HH", pkt.dport, pkt.sport)
+            return source_prefix + src + dst + struct.pack(
+                "!HH", pkt.dport, pkt.sport
+            )
 
     def _strip_padding(self, pkt: Packet) -> Optional[bytes]:
         """Strip the packet of any padding, and return the padding.
@@ -884,23 +962,51 @@ class TCPSession(IPSession):
                 pkt[IP].chksum = None
             pkt = pkt / packet
             pkt.wirelen = None
+            # Keep the capture point on the reassembled result so its origin
+            # remains traceable after the offline reader is closed.
+            pkt.capture_source = self._get_source(pkt)
             return pkt
         return None
 
-    def _get_ambiguous_flow(self, pkt, ident):
-        # type: (Packet, bytes) -> _TCPAmbiguousFlow
+    def _get_ambiguous_flow(self, pkt, ident, source):
+        # type: (Packet, bytes, Optional[CaptureSource]) -> _TCPAmbiguousFlow
         flow = self._ambiguous_flows.get(ident)
         if flow is not None:
-            return flow
+            if flow.source != source:
+                # The TCP-level ident collided across capture points (e.g.
+                # an FNV-1a collision).  Never merge them: start a separate
+                # flow under a collision-suffixed ident.
+                ident = self._disambiguate_ident(ident, source)
+                flow = self._ambiguous_flows.get(ident)
+            if flow is not None:
+                return flow
         tcp = pkt["TCP"]
         underlayer = tcp.underlayer
         src = str(getattr(underlayer, "src", ""))
         dst = str(getattr(underlayer, "dst", ""))
         sport = int(tcp.sport)
         dport = int(tcp.dport)
-        flow = _TCPAmbiguousFlow(ident, src, sport, dst, dport)
+        flow = _TCPAmbiguousFlow(
+            ident,
+            src,
+            sport,
+            dst,
+            dport,
+            source=source,
+        )
         self._ambiguous_flows[ident] = flow
         return flow
+
+    def _disambiguate_ident(self, ident, source):
+        # type: (bytes, Optional[CaptureSource]) -> bytes
+        """Build a collision-free flow ident for a collided capture point."""
+        suffix = 1
+        while True:
+            candidate = ident + b"\x00C" + struct.pack("!I", suffix)
+            existing = self._ambiguous_flows.get(candidate)
+            if existing is None or existing.source == source:
+                return candidate
+            suffix += 1
 
     def _add_conflict_diagnostics(
         self,
@@ -923,6 +1029,7 @@ class TCPSession(IPSession):
                     sequence_end,
                     segment_sequence=meta_a[0] if meta_a else None,
                     timestamp=meta_a[1] if meta_a else None,
+                    capture_source=flow.source,
                 ),
                 TCPReassemblySource(
                     frame_b,
@@ -931,6 +1038,7 @@ class TCPSession(IPSession):
                     sequence_end,
                     segment_sequence=current_sequence,
                     timestamp=current_timestamp,
+                    capture_source=flow.source,
                 ),
             ]
             self.diagnostics.append(
@@ -946,6 +1054,7 @@ class TCPSession(IPSession):
                     end,
                     sources=sources,
                     reason="different retransmitted payload",
+                    capture_source=flow.source,
                 )
             )
 
@@ -970,8 +1079,9 @@ class TCPSession(IPSession):
             return
         flow.expected_end = flow.consumed + header_end + 4 + length
 
-    def _wrap_ambiguous_packet(self, pkt, app_packet, isn, message_start):
-        # type: (Packet, Packet, int, int) -> Packet
+    def _wrap_ambiguous_packet(self, pkt, app_packet, isn, message_start,
+                               source):
+        # type: (Packet, Packet, int, int, Optional[CaptureSource]) -> Packet
         from scapy.layers.inet import IP, TCP
 
         outer = pkt.copy()
@@ -982,6 +1092,10 @@ class TCPSession(IPSession):
             outer[IP].chksum = None
         outer = outer / app_packet
         outer.wirelen = None
+        # The reassembled message only contains bytes captured at this
+        # capture point; stamp it so the origin survives after the reader
+        # (and therefore the input file) has been closed.
+        outer.capture_source = source
         return outer
 
     def _quarantine_conflicted_message(self, flow):
@@ -1091,6 +1205,7 @@ class TCPSession(IPSession):
                 packet,
                 flow.isn if flow.isn is not None else 0,
                 message_start,
+                flow.source,
             )
             self._ambiguous_outputs.append(wrapped)
 
@@ -1098,7 +1213,9 @@ class TCPSession(IPSession):
         # type: (Packet, bytes, Dict[str, Any], int) -> Optional[Packet]
         from scapy.layers.inet import TCP
 
-        flow = self._get_ambiguous_flow(pkt, ident)
+        source = self._get_source(pkt)
+        flow = self._get_ambiguous_flow(pkt, ident, source)
+        ident = flow.ident
         tcp = pkt[TCP]
         seq = int(tcp.seq)
         timestamp = getattr(pkt, "time", None)
@@ -1174,6 +1291,7 @@ class TCPSession(IPSession):
                             start,
                             end,
                             reason="byte range absent from capture at finish",
+                            capture_source=flow.source,
                         )
                     )
         return [

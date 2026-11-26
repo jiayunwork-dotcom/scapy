@@ -1320,6 +1320,93 @@ def rdpcap(filename, count=-1):
         return fdesc.read_all(count=count)
 
 
+class CaptureSource(object):
+    """Identity of the capture point a packet was read from.
+
+    Two packets only share a capture source when they come from the same
+    input file, the same PCAPNG section and the same interface of that
+    section.  Interface names, network addresses or TCP ports are not part
+    of the identity: two collection interfaces may be identically named and
+    observe the same addresses, but their bytes must never be reassembled
+    into the same stream.
+
+    :param filename: name of the input file (or a descriptive label for
+        unnamed streams)
+    :param section: zero-based PCAPNG section number
+    :param interface_id: zero-based interface ID, interpreted within the
+        section
+    :param interface_name: name declared by the Interface Description Block,
+        if any
+    """
+
+    __slots__ = (
+        "filename",
+        "section",
+        "interface_id",
+        "interface_name",
+        "_key",
+    )
+
+    def __init__(self, filename, section, interface_id, interface_name=None):
+        # type: (str, int, int, Optional[str]) -> None
+        self.filename = filename
+        self.section = section
+        self.interface_id = interface_id
+        self.interface_name = interface_name
+        self._key = (filename, section, interface_id)
+
+    @property
+    def key(self):
+        # type: () -> Tuple[str, int, int]
+        """Hashable identity, independent of the interface display name."""
+        return self._key
+
+    def to_dict(self):
+        # type: () -> Dict[str, Any]
+        return {
+            "filename": self.filename,
+            "section": self.section,
+            "interface_id": self.interface_id,
+            "interface_name": self.interface_name,
+        }
+
+    def summary(self):
+        # type: () -> str
+        if self.interface_name is None:
+            interface = "interface %d" % self.interface_id
+        else:
+            interface = "interface %d (%s)" % (
+                self.interface_id,
+                self.interface_name,
+            )
+        return "%s#section=%d#%s" % (
+            self.filename,
+            self.section,
+            interface,
+        )
+
+    def __eq__(self, other):
+        # type: (Any) -> bool
+        if not isinstance(other, CaptureSource):
+            return NotImplemented
+        return self._key == other._key
+
+    def __ne__(self, other):
+        # type: (Any) -> bool
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __hash__(self):
+        # type: () -> int
+        return hash(self._key)
+
+    def __repr__(self):
+        # type: () -> str
+        return "<CaptureSource %s>" % self.summary()
+
+
 # NOTE: Type hinting
 # Mypy doesn't understand the following metaclass, and thinks each
 # constructor (PcapReader...) needs 3 arguments each. To avoid this,
@@ -1432,6 +1519,20 @@ class RawPcapReader(metaclass=PcapReader_metaclass):
     # an offline capture with a filter) whose lifetime is bound to this reader.
     # It is reaped in close() so it does not linger as a zombie (#4512).
     subproc = None  # type: Optional[subprocess.Popen[bytes]]
+
+    def _capture_source(self):
+        # type: () -> CaptureSource
+        """The single capture source exposed by a classic pcap file.
+
+        Classic pcap has neither sections nor interface blocks, so every
+        packet belongs to section 0, interface 0.  Packets from distinct
+        files still get distinct sources through their filenames.
+        """
+        source = getattr(self, "_capture_source_obj", None)
+        if source is None:
+            source = CaptureSource(self.filename, 0, 0)
+            self._capture_source_obj = source
+        return source
 
     def __init__(self, filename, fdesc=None, magic=None):  # type: ignore
         # type: (str, _ByteStream, bytes) -> None
@@ -1630,6 +1731,7 @@ class PcapReader(RawPcapReader):
         power = Decimal(10) ** Decimal(-9 if self.nano else -6)
         p.time = EDecimal(pkt_info.sec + power * pkt_info.usec)
         p.wirelen = pkt_info.wirelen
+        p.capture_source = self._capture_source()
         return p
 
     def recv(self, size=MTU, **kwargs):  # type: ignore
@@ -1666,13 +1768,16 @@ class RawPcapNgReader(RawPcapReader):
                                             ["linktype", "tsresol",
                                              "tshigh", "tslow", "wirelen",
                                              "comments", "ifname", "direction",
-                                             "process_information"])
+                                             "process_information",
+                                             "capture_source"])
 
     def __init__(self, filename, fdesc=None, magic=None):  # type: ignore
         # type: (str, IO[bytes], bytes) -> None
         self.filename = filename
         self.f = fdesc
         # A list of (linktype, snaplen, tsresol); will be populated by IDBs.
+        # Per the pcapng specification, interface IDs are scoped to a
+        # section: every Section Header Block resets this list.
         self.interfaces = []  # type: List[Tuple[int, int, Dict[str, Any]]]
         self.default_options = {
             "tsresol": 1000000
@@ -1693,6 +1798,10 @@ class RawPcapNgReader(RawPcapReader):
         self.endian = "!"  # Will be overwritten by first SHB
         self.process_information = []  # type: List[Dict[str, Any]]
         self._tls_state = None  # type: Optional[Tuple[Dict[str, bytes], bool]]
+        # Zero-based number of the section currently being read, and the
+        # CaptureSource objects already built for its interfaces.
+        self.section_number = -1
+        self._source_cache = {}  # type: Dict[int, CaptureSource]
 
         if magic != b"\x0a\x0d\x0d\x0a":  # PcapNg:
             raise Scapy_Exception(
@@ -1797,6 +1906,30 @@ class RawPcapNgReader(RawPcapReader):
                                   " options (too short)")
         self._read_block_tail(blocklen)
         self._read_options(options)
+        # Interface IDs and process information indices are scoped to the
+        # section opened by this SHB, so drop everything from previous
+        # sections before reading the new IDBs.
+        self.section_number += 1
+        self.interfaces = []
+        self.process_information = []
+        self._source_cache = {}
+
+    def _capture_source(self, intid, ifname=None):
+        # type: (int, Optional[bytes]) -> CaptureSource
+        """Return the (cached) CaptureSource for an interface of this section."""
+        source = self._source_cache.get(intid)
+        if source is None:
+            interface_name = None
+            if ifname is not None:
+                interface_name = ifname.decode("utf-8", "backslashreplace")
+            source = CaptureSource(
+                self.filename,
+                self.section_number,
+                intid,
+                interface_name,
+            )
+            self._source_cache[intid] = source
+        return source
 
     def _read_packet(self, size=MTU):  # type: ignore
         # type: (int) -> Tuple[bytes, RawPcapNgReader.PacketMetadata]
@@ -1959,7 +2092,9 @@ class RawPcapNgReader(RawPcapReader):
                                                ifname=ifname,
                                                direction=direction,
                                                process_information=process_information,
-                                               comments=comments))
+                                               comments=comments,
+                                               capture_source=self._capture_source(
+                                                   intid, ifname)))
 
     def _read_block_spb(self, block, size):
         # type: (bytes, int) -> Optional[Tuple[bytes, RawPcapNgReader.PacketMetadata]]  # noqa: E501
@@ -1987,7 +2122,9 @@ class RawPcapNgReader(RawPcapReader):
                                                ifname=None,
                                                direction=None,
                                                process_information={},
-                                               comments=None))
+                                               comments=None,
+                                               capture_source=self._capture_source(
+                                                   intid)))
 
     def _read_block_pkt(self, block, size):
         # type: (bytes, int) -> Optional[Tuple[bytes, RawPcapNgReader.PacketMetadata]]  # noqa: E501
@@ -2012,7 +2149,9 @@ class RawPcapNgReader(RawPcapReader):
                                                ifname=None,
                                                direction=None,
                                                process_information={},
-                                               comments=None))
+                                               comments=None,
+                                               capture_source=self._capture_source(
+                                                   intid)))
 
     def _read_block_dsb(self, block, size):
         # type: (bytes, int) -> None
@@ -2124,7 +2263,8 @@ class PcapNgReader(RawPcapNgReader, PcapReader):
         rp = super(PcapNgReader, self)._read_packet(size=size)
         if rp is None:
             raise EOFError
-        s, (linktype, tsresol, tshigh, tslow, wirelen, comments, ifname, direction, process_information) = rp  # noqa: E501
+        s, (linktype, tsresol, tshigh, tslow, wirelen, comments, ifname,
+            direction, process_information, capture_source) = rp
         try:
             cls = conf.l2types.num2layer[linktype]  # type: Type[Packet]
             p = cls(s, **kwargs)  # type: Packet
@@ -2143,6 +2283,7 @@ class PcapNgReader(RawPcapNgReader, PcapReader):
         p.comments = comments
         p.direction = direction
         p.process_information = process_information.copy()
+        p.capture_source = capture_source
         if ifname is not None:
             p.sniffed_on = ifname.decode('utf-8', 'backslashreplace')
         return p

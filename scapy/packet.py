@@ -46,7 +46,7 @@ from scapy.base_classes import BasePacket, Gen, SetGen, Packet_metaclass, \
 from scapy.interfaces import _GlobInterfaceType
 from scapy.volatile import RandField, VolatileValue
 from scapy.utils import import_hexcap, tex_escape, colgen, issubtype, \
-    pretty_list, EDecimal
+    pretty_list, EDecimal, CaptureSource
 from scapy.error import Scapy_Exception, log_runtime, warning
 from scapy.libs.test_pyx import PYX
 
@@ -99,6 +99,8 @@ class Packet(
         "_answered",
         # used when sniffing
         "direction", "sniffed_on",
+        # capture origin (file / pcapng section / interface), set by readers
+        "capture_source",
         # handle snaplen Vs real length
         "wirelen",
         "comments",
@@ -123,6 +125,7 @@ class Packet(
     parent: Optional['Packet']
     direction: Optional[int]
     sniffed_on: Optional[_GlobInterfaceType]
+    capture_source: Optional[CaptureSource]
     wirelen: Optional[int]
     comments: Optional[List[bytes]]
     process_information: Optional[Dict[str, Any]]
@@ -203,6 +206,7 @@ class Packet(
         object.__setattr__(self, "wirelen", None)
         object.__setattr__(self, "direction", None)
         object.__setattr__(self, "sniffed_on", None)
+        object.__setattr__(self, "capture_source", None)
         object.__setattr__(self, "comments", None)
         object.__setattr__(self, "process_information", None)
         object.__setattr__(self, "stop_dissection_after", stop_dissection_after)
@@ -283,6 +287,7 @@ class Packet(
             "sent_time": self.sent_time,
             "direction": self.direction,
             "sniffed_on": self.sniffed_on,
+            "capture_source": self.capture_source,
             "wirelen": self.wirelen,
             # Keep both keys for compatibility with historical/transition code.
             "comment": self.comment,
@@ -314,6 +319,9 @@ class Packet(
         self.sent_time = state.get("sent_time", self.sent_time)
         self.direction = state.get("direction", self.direction)
         self.sniffed_on = state.get("sniffed_on", self.sniffed_on)
+        self.capture_source = state.get(
+            "capture_source", self.capture_source
+        )
         self.wirelen = state.get("wirelen", self.wirelen)
 
         if "comments" in state:
@@ -525,6 +533,7 @@ class Packet(
         clone.comments = self.comments
         clone.direction = self.direction
         clone.sniffed_on = self.sniffed_on
+        clone.capture_source = self.capture_source
         return clone
 
     def _resolve_alias(self, attr):
@@ -1249,6 +1258,7 @@ class Packet(
         pkt.comments = self.comments
         pkt.sniffed_on = self.sniffed_on
         pkt.direction = self.direction
+        pkt.capture_source = self.capture_source
         if payload is not None:
             pkt.add_payload(payload)
         return pkt
